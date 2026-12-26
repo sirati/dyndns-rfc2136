@@ -101,17 +101,13 @@ pub async fn serve(config: &Config, app: Arc<App>) -> Result<(), ServerError> {
 
 /// Builds the ACME TLS root certificate store when `acme_ca_certificate` is configured.
 ///
-/// By default, setting `acme_ca_certificate` replaces the public WebPKI root set so a
-/// private test or internal CA never silently falls back to public roots. Public roots
-/// are appended only when `acme_ca_append_public_roots` is explicitly enabled.
+/// Setting `acme_ca_certificate` unconditionally replaces the public WebPKI root
+/// store so a private test or internal CA never silently falls back to public roots.
 pub fn build_acme_root_store(config: &Config) -> Result<Option<RootCertStore>, ServerError> {
     let Some(path) = &config.acme_ca_certificate else {
         return Ok(None);
     };
     let mut roots = RootCertStore::empty();
-    if config.acme_ca_append_public_roots {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    }
     let mut reader = BufReader::new(File::open(path).map_err(ServerError::Certificate)?);
     let mut added = 0_u32;
     for certificate in rustls_pemfile::certs(&mut reader) {

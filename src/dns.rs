@@ -1,6 +1,4 @@
-use crate::config::{Host, Tsig, TsigAlgorithm};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use crate::config::{ConfigError, Host, Tsig, TsigAlgorithm};
 use dns_update::providers::rfc2136::DnsAddress;
 use dns_update::{DnsRecord, DnsRecordType, DnsUpdater};
 use std::net::{IpAddr, SocketAddr};
@@ -8,8 +6,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DnsError {
-    #[error("TSIG secret is not valid base64")]
-    Secret(#[from] base64::DecodeError),
+    #[error("TSIG secret is invalid: {0}")]
+    Secret(#[from] ConfigError),
     #[error("could not configure RFC 2136 client: {0:?}")]
     Configuration(dns_update::Error),
     #[error("RFC 2136 update failed: {0:?}")]
@@ -24,7 +22,7 @@ pub struct Rfc2136Writer {
 
 impl Rfc2136Writer {
     pub fn new(server: SocketAddr, tsig: &Tsig, ttl: u32) -> Result<Self, DnsError> {
-        let secret = STANDARD.decode(&tsig.secret_base64)?;
+        let secret = tsig.decode_secret()?;
         let algorithm = match tsig.algorithm {
             TsigAlgorithm::HmacSha256 => dns_update::TsigAlgorithm::HmacSha256,
             TsigAlgorithm::HmacSha384 => dns_update::TsigAlgorithm::HmacSha384,

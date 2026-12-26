@@ -1,6 +1,8 @@
 mod acme;
 
 use acme::validate_directory;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -20,8 +22,6 @@ pub struct Config {
     pub acme_cache_dir: PathBuf,
     #[serde(default)]
     pub acme_ca_certificate: Option<PathBuf>,
-    #[serde(default)]
-    pub acme_ca_append_public_roots: bool,
     pub dns_server: SocketAddr,
     #[serde(default = "default_ttl")]
     pub ttl: u32,
@@ -144,9 +144,6 @@ impl Config {
         {
             return invalid("acme_ca_certificate must be absolute");
         }
-        if self.acme_ca_append_public_roots && self.acme_ca_certificate.is_none() {
-            return invalid("acme_ca_append_public_roots requires acme_ca_certificate");
-        }
         if self.ttl == 0 || self.request_timeout_seconds == 0 {
             return invalid("ttl and request_timeout_seconds must be non-zero");
         }
@@ -268,11 +265,26 @@ impl ProbeTsigSecrets {
     }
 }
 
+impl Tsig {
+    /// Decode and validate the Base64 TSIG key material (shared between
+    /// build-time `validate-plan` and runtime `Rfc2136Writer::new`).
+    pub fn decode_secret(&self) -> Result<Vec<u8>, ConfigError> {
+        if self.secret_base64.is_empty() || has_control_bytes(&self.secret_base64) {
+            return invalid("TSIG secret must not be empty or contain control bytes");
+        }
+        let decoded = STANDARD
+            .decode(&self.secret_base64)
+            .map_err(|_| ConfigError::Invalid("TSIG secret is not valid base64".into()))?;
+        if decoded.is_empty() {
+            return invalid("TSIG secret decoded to zero bytes");
+        }
+        Ok(decoded)
+    }
+}
+
 fn validate_tsig(tsig: &Tsig) -> Result<(), ConfigError> {
     dns_name(&tsig.key_name)?;
-    if tsig.secret_base64.is_empty() || has_control_bytes(&tsig.secret_base64) {
-        return invalid("TSIG secret must not be empty or contain control bytes");
-    }
+    let _ = tsig.decode_secret()?;
     Ok(())
 }
 

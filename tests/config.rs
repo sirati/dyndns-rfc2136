@@ -97,7 +97,24 @@ fn accepts_custom_acme_directory_and_test_ca() {
         );
     let config: Config = toml::from_str(&custom).unwrap();
     config.validate().unwrap();
-    assert!(!config.acme_ca_append_public_roots);
+}
+
+#[test]
+fn rejects_invalid_base64_tsig_in_validate_plan_and_secrets() {
+    use dyndns_rfc2136::config::ProbeTsigSecrets;
+
+    let directory = tempfile::tempdir().unwrap();
+    let bad_tsig = directory.path().join("bad-tsig.toml");
+    fs::write(
+        &bad_tsig,
+        "[tsig]\nkey_name = \"dyndns-key.example.org\"\nsecret_base64 = \"not!!!valid===base64\"\nalgorithm = \"hmac-sha256\"\n",
+    )
+    .unwrap();
+    let err = ProbeTsigSecrets::load_for_build_validation(&bad_tsig).unwrap_err();
+    assert!(
+        err.to_string().contains("base64"),
+        "expected base64 error, got: {err}"
+    );
 }
 
 #[test]
@@ -167,12 +184,11 @@ fn custom_acme_ca_replaces_public_roots_by_default() {
     );
     fs::write(&ca_path, valid_cert_pem).unwrap();
     let replaced = build_acme_root_store(&base_config).unwrap().unwrap();
-    assert_eq!(replaced.len(), 1, "custom acme_ca_certificate must replace public WebPKI roots by default");
-
-    // Explicitly opting into appending public roots adds WebPKI roots alongside the custom CA.
-    base_config.acme_ca_append_public_roots = true;
-    let appended = build_acme_root_store(&base_config).unwrap().unwrap();
-    assert!(appended.len() > 100, "acme_ca_append_public_roots=true should append WebPKI roots");
+    assert_eq!(
+        replaced.len(),
+        1,
+        "custom acme_ca_certificate must unconditionally replace public WebPKI roots"
+    );
 
     // Invalid DER inside PEM must still be rejected cleanly.
     let bad_cert_pem = concat!(
