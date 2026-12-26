@@ -99,12 +99,19 @@ pub async fn serve(config: &Config, app: Arc<App>) -> Result<(), ServerError> {
     )))
 }
 
-fn acme_client(config: &Config) -> Result<Option<Arc<ClientConfig>>, ServerError> {
+/// Builds the ACME TLS root certificate store when `acme_ca_certificate` is configured.
+///
+/// By default, setting `acme_ca_certificate` replaces the public WebPKI root set so a
+/// private test or internal CA never silently falls back to public roots. Public roots
+/// are appended only when `acme_ca_append_public_roots` is explicitly enabled.
+pub fn build_acme_root_store(config: &Config) -> Result<Option<RootCertStore>, ServerError> {
     let Some(path) = &config.acme_ca_certificate else {
         return Ok(None);
     };
     let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if config.acme_ca_append_public_roots {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     let mut reader = BufReader::new(File::open(path).map_err(ServerError::Certificate)?);
     let mut added = 0_u32;
     for certificate in rustls_pemfile::certs(&mut reader) {
@@ -117,6 +124,13 @@ fn acme_client(config: &Config) -> Result<Option<Arc<ClientConfig>>, ServerError
     if added == 0 {
         return Err(ServerError::InvalidCertificate);
     }
+    Ok(Some(roots))
+}
+
+fn acme_client(config: &Config) -> Result<Option<Arc<ClientConfig>>, ServerError> {
+    let Some(roots) = build_acme_root_store(config)? else {
+        return Ok(None);
+    };
     let provider = rustls_acme::futures_rustls::rustls::crypto::ring::default_provider();
     let client = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()

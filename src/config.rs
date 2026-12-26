@@ -10,6 +10,8 @@ use thiserror::Error;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub schema_version: Option<u32>,
     pub listen: SocketAddr,
     pub acme_domain: String,
     pub acme_contact: String,
@@ -18,6 +20,8 @@ pub struct Config {
     pub acme_cache_dir: PathBuf,
     #[serde(default)]
     pub acme_ca_certificate: Option<PathBuf>,
+    #[serde(default)]
+    pub acme_ca_append_public_roots: bool,
     pub dns_server: SocketAddr,
     #[serde(default = "default_ttl")]
     pub ttl: u32,
@@ -50,6 +54,21 @@ pub struct Host {
 #[serde(deny_unknown_fields)]
 pub struct Secrets {
     pub tsig: Tsig,
+    pub credentials: Vec<Credential>,
+}
+
+/// TSIG-only secrets document (for separate `probe-tsig.toml` or `bridge-tsig.toml`
+/// without exposing router HTTP credentials to the probe prison).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeTsigSecrets {
+    pub tsig: Tsig,
+}
+
+/// HTTP credentials-only secrets document (`bridge-credentials.toml`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialsSecrets {
     pub credentials: Vec<Credential>,
 }
 
@@ -106,9 +125,17 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(version) = self.schema_version
+            && version != 1
+        {
+            return invalid(format!("unsupported schema_version {version}; expected 1"));
+        }
         dns_name(&self.acme_domain)?;
         if !self.acme_contact.starts_with("mailto:") || self.acme_contact.len() <= 7 {
             return invalid("acme_contact must be a non-empty mailto: URI");
+        }
+        if has_control_bytes(&self.acme_contact) || has_control_bytes(&self.acme_directory) {
+            return invalid("ACME fields must not contain control bytes");
         }
         validate_directory(&self.acme_directory)?;
         absolute_runtime_dir(&self.acme_cache_dir, "acme_cache_dir")?;
@@ -116,6 +143,9 @@ impl Config {
             && !path.is_absolute()
         {
             return invalid("acme_ca_certificate must be absolute");
+        }
+        if self.acme_ca_append_public_roots && self.acme_ca_certificate.is_none() {
+            return invalid("acme_ca_append_public_roots requires acme_ca_certificate");
         }
         if self.ttl == 0 || self.request_timeout_seconds == 0 {
             return invalid("ttl and request_timeout_seconds must be non-zero");
@@ -169,11 +199,29 @@ impl Secrets {
         Ok(value)
     }
 
+    pub fn load_split(
+        tsig_path: &Path,
+        credentials_path: &Path,
+        config: &Config,
+    ) -> Result<Self, ConfigError> {
+        let tsig_doc = ProbeTsigSecrets::load(tsig_path)?;
+        validate_secret_file(credentials_path)?;
+        let cred_text = read(credentials_path)?;
+        let cred_doc: CredentialsSecrets =
+            toml::from_str(&cred_text).map_err(|source| ConfigError::Toml {
+                path: credentials_path.to_path_buf(),
+                source,
+            })?;
+        let value = Self {
+            tsig: tsig_doc.tsig,
+            credentials: cred_doc.credentials,
+        };
+        value.validate(config)?;
+        Ok(value)
+    }
+
     fn validate(&self, config: &Config) -> Result<(), ConfigError> {
-        dns_name(&self.tsig.key_name)?;
-        if self.tsig.secret_base64.is_empty() {
-            return invalid("TSIG secret must not be empty");
-        }
+        validate_tsig(&self.tsig)?;
         let mut users = HashSet::new();
         for credential in &self.credentials {
             if credential.username.is_empty() || credential.password.is_empty() {
@@ -196,6 +244,40 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+impl ProbeTsigSecrets {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        validate_secret_file(path)?;
+        let text = read(path)?;
+        Self::parse_and_validate(path, &text)
+    }
+
+    pub fn load_for_build_validation(path: &Path) -> Result<Self, ConfigError> {
+        let text = read(path)?;
+        Self::parse_and_validate(path, &text)
+    }
+
+    fn parse_and_validate(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        let value: Self = toml::from_str(text).map_err(|source| ConfigError::Toml {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        validate_tsig(&value.tsig)?;
+        Ok(value)
+    }
+}
+
+fn validate_tsig(tsig: &Tsig) -> Result<(), ConfigError> {
+    dns_name(&tsig.key_name)?;
+    if tsig.secret_base64.is_empty() || has_control_bytes(&tsig.secret_base64) {
+        return invalid("TSIG secret must not be empty or contain control bytes");
+    }
+    Ok(())
+}
+
+fn has_control_bytes(value: &str) -> bool {
+    value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
 }
 
 pub fn canonical_name(value: &str) -> Result<String, ConfigError> {
